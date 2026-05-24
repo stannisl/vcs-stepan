@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <map>
 
+#include "CommitHistory.h"
 #include "Utils.h"
 
 StagingArea::StagingArea(const std::string& vcsDir) : indexPath_(vcsDir + "/index.json") { load(); }
@@ -33,9 +35,22 @@ Commit StagingArea::createCommit(const std::string& message,
     commit.message = message;
     commit.timestamp = Utils::getCurrentTime();
     commit.parentHash = parentHash;
+
+    std::map<std::string, FileSnapshot> snapshots;
+    if (!parentHash.empty()) {
+        const std::string vcsDir = std::filesystem::path(indexPath_).parent_path().string();
+        for (const FileSnapshot& file : CommitHistory(vcsDir).loadCommit(parentHash).files) {
+            snapshots[file.path] = file;
+        }
+    }
+
     for (const std::string& path : stagedFiles_) {
         const std::string content = Utils::readFile(workingDir + "/" + path);
-        commit.files.push_back({path, Utils::hashString(content), content});
+        snapshots[path] = {path, Utils::hashString(content), content};
+    }
+
+    for (const auto& [path, snapshot] : snapshots) {
+        commit.files.push_back(snapshot);
     }
     commit.hash = Commit::generateHash(commit.message, commit.timestamp, commit.parentHash, commit.files);
     return commit;

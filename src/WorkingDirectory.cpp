@@ -29,6 +29,22 @@ void WorkingDirectory::writeFile(const std::string& relativePath, const std::str
     Utils::writeFile(rootPath_ + "/" + relativePath, content);
 }
 
+void WorkingDirectory::removeFile(const std::string& relativePath) const {
+    std::filesystem::path path = std::filesystem::path(rootPath_) / relativePath;
+    std::error_code error;
+    std::filesystem::remove(path, error);
+
+    std::filesystem::path parent = path.parent_path();
+    const std::filesystem::path root = std::filesystem::path(rootPath_);
+    while (!parent.empty() && parent != root) {
+        if (!std::filesystem::is_empty(parent, error)) {
+            break;
+        }
+        std::filesystem::remove(parent, error);
+        parent = parent.parent_path();
+    }
+}
+
 void WorkingDirectory::restoreFromCommit(const Commit& commit) const {
     for (const FileSnapshot& file : commit.files) {
         writeFile(file.path, file.content);

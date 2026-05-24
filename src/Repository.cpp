@@ -2,7 +2,9 @@
 
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <set>
+#include <sstream>
 
 #include "Branch.h"
 #include "CommitHistory.h"
@@ -18,6 +20,41 @@ std::string getWorkingChecksum(const WorkingDirectory& workingDir, const std::st
         return "";
     }
     return Utils::hashString(workingDir.readFile(path));
+}
+
+std::map<std::string, FileSnapshot> buildSnapshotMap(const Commit& commit) {
+    std::map<std::string, FileSnapshot> snapshots;
+    for (const FileSnapshot& file : commit.files) {
+        snapshots[file.path] = file;
+    }
+    return snapshots;
+}
+
+const FileSnapshot* findSnapshot(const std::map<std::string, FileSnapshot>& snapshots, const std::string& path) {
+    const auto it = snapshots.find(path);
+    return it == snapshots.end() ? nullptr : &it->second;
+}
+
+bool sameSnapshot(const FileSnapshot* left, const FileSnapshot* right) {
+    if (left == nullptr || right == nullptr) {
+        return left == right;
+    }
+    return left->checksum == right->checksum;
+}
+
+bool matchesSnapshot(const WorkingDirectory& workingDir, const std::string& path, const FileSnapshot* snapshot) {
+    if (snapshot == nullptr) {
+        return !workingDir.fileExists(path);
+    }
+    return workingDir.fileExists(path) && getWorkingChecksum(workingDir, path) == snapshot->checksum;
+}
+
+std::string formatPathList(const std::vector<std::string>& paths) {
+    std::ostringstream output;
+    for (const std::string& path : paths) {
+        output << "\t" << path << "\n";
+    }
+    return output.str();
 }
 }  // namespace
 
@@ -48,7 +85,9 @@ void Repository::init() {
 void Repository::add(const std::string& filepath) {
     assertInitialized();
     WorkingDirectory workdir(workingDir_);
-    if (!workdir.fileExists(filepath)) throw std::runtime_error("Файл '" + filepath + "' не найден.");
+    if (!workdir.fileExists(filepath)) {
+        throw std::runtime_error("fatal: pathspec '" + filepath + "' did not match any files");
+    }
     StagingArea(vcsDir_).addFile(filepath);
     std::cout << "Файл '" << filepath << "' добавлен в индекс\n";
 }
@@ -58,7 +97,7 @@ void Repository::commit(const std::string& message) {
     loadCurrentBranch();
     StagingArea staging(vcsDir_);
     auto staged = staging.getStagedFiles();
-    if (staged.empty()) throw std::runtime_error("Нет файлов для коммита. Добавьте файлы через 'vcs add'.");
+    if (staged.empty()) throw std::runtime_error("nothing to commit");
     CommitHistory history(vcsDir_);
     Commit commitObject = staging.createCommit(message, history.getHeadHash(currentBranch_), workingDir_);
     history.saveCommit(commitObject);
@@ -166,10 +205,88 @@ void Repository::branch(const std::string& name) {
 
 void Repository::checkout(const std::string& branchName) {
     assertInitialized();
+    loadCurrentBranch();
     Branch branches(vcsDir_);
-    if (!branches.branchExists(branchName)) throw std::runtime_error("Ветка '" + branchName + "' не существует.");
-    const std::string headHash = branches.getBranchHead(branchName);
-    if (!headHash.empty()) WorkingDirectory(workingDir_).restoreFromCommit(CommitHistory(vcsDir_).loadCommit(headHash));
+    if (!branches.branchExists(branchName)) {
+        throw std::runtime_error("error: pathspec '" + branchName + "' did not match any branch");
+    }
+    if (branchName == currentBranch_) {
+        std::cout << "Уже на ветке '" << branchName << "'\n";
+        return;
+    }
+
+    CommitHistory history(vcsDir_);
+    Commit currentCommit;
+    Commit targetCommit;
+    const std::string currentHeadHash = history.getHeadHash(currentBranch_);
+    const std::string targetHeadHash = branches.getBranchHead(branchName);
+    if (!currentHeadHash.empty()) {
+        currentCommit = history.loadCommit(currentHeadHash);
+    }
+    if (!targetHeadHash.empty()) {
+        targetCommit = history.loadCommit(targetHeadHash);
+    }
+
+    const auto currentSnapshots = buildSnapshotMap(currentCommit);
+    const auto targetSnapshots = buildSnapshotMap(targetCommit);
+    WorkingDirectory workingDir(workingDir_);
+    const auto workingFiles = workingDir.getAllFiles();
+    const auto stagedFiles = StagingArea(vcsDir_).getStagedFiles();
+    const std::set<std::string> stagedSet(stagedFiles.begin(), stagedFiles.end());
+
+    std::set<std::string> allPaths;
+    for (const auto& [path, snapshot] : currentSnapshots) allPaths.insert(path);
+    for (const auto& [path, snapshot] : targetSnapshots) allPaths.insert(path);
+    for (const std::string& path : workingFiles) allPaths.insert(path);
+    for (const std::string& path : stagedFiles) allPaths.insert(path);
+
+    std::vector<std::string> trackedConflicts;
+    std::vector<std::string> untrackedConflicts;
+    for (const std::string& path : allPaths) {
+        const FileSnapshot* currentSnapshot = findSnapshot(currentSnapshots, path);
+        const FileSnapshot* targetSnapshot = findSnapshot(targetSnapshots, path);
+        const bool locallyModified = !matchesSnapshot(workingDir, path, currentSnapshot);
+        const bool hasStagedChange = stagedSet.count(path) > 0;
+        const bool targetDiffersFromCurrent = !sameSnapshot(currentSnapshot, targetSnapshot);
+
+        if ((!locallyModified && !hasStagedChange) || !targetDiffersFromCurrent) {
+            continue;
+        }
+        if (currentSnapshot == nullptr && workingDir.fileExists(path) && targetSnapshot != nullptr) {
+            untrackedConflicts.push_back(path);
+        } else {
+            trackedConflicts.push_back(path);
+        }
+    }
+
+    if (!trackedConflicts.empty()) {
+        throw std::runtime_error(
+            "error: Your local changes to the following files would be overwritten by checkout:\n" +
+            formatPathList(trackedConflicts) +
+            "Please commit your changes or stash them before you switch branches.");
+    }
+    if (!untrackedConflicts.empty()) {
+        throw std::runtime_error(
+            "error: The following untracked working tree files would be overwritten by checkout:\n" +
+            formatPathList(untrackedConflicts) +
+            "Please move or remove them before you switch branches.");
+    }
+
+    for (const auto& [path, snapshot] : targetSnapshots) {
+        const FileSnapshot* currentSnapshot = findSnapshot(currentSnapshots, path);
+        const bool preserveLocalChanges =
+            sameSnapshot(currentSnapshot, &snapshot) && !matchesSnapshot(workingDir, path, currentSnapshot);
+        if (!preserveLocalChanges) {
+            workingDir.writeFile(path, snapshot.content);
+        }
+    }
+
+    for (const auto& [path, snapshot] : currentSnapshots) {
+        if (targetSnapshots.count(path) == 0) {
+            workingDir.removeFile(path);
+        }
+    }
+
     currentBranch_ = branchName;
     saveCurrentBranch();
     StagingArea(vcsDir_).clear();
